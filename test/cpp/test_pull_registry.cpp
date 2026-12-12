@@ -13,6 +13,7 @@
 #include <lemon/registry_files.h>
 #include <lemon/utils/path_utils.h>
 
+#include "show_all_models.h"
 #include "support/test_state_isolation.h"
 
 #include <nlohmann/json.hpp>
@@ -378,6 +379,125 @@ void test_a_suggested_pull_uses_the_default_source() {
           !fs::exists(fs::path(restarted.get_hf_cache_dir()) /
                       lemon::registry_repo_cache_dir_name(repo, RegistryId("huggingface"))),
           "a later name-only pull keeps the complete ModelScope copy instead of re-fetching it");
+}
+
+ModelManagerConfig fixed_source_config(Fixture& fx, const std::string& source) {
+    ModelManagerConfig config;
+    config.default_model_source = [&] { return source; };
+    config.repository_for = [&](const ArtifactRef& ref) {
+        return std::make_unique<ScriptedRepository>(ref, fx.script, fx.stage.string(), &fx.trace);
+    };
+    return config;
+}
+
+void test_fixed_modelscope_first_load_skips_catalog_rebuild() {
+    ShowAllModels show_all;
+    Fixture fx = make_fixture();
+    const std::string source = "huggingface", repo = "OpenBMB/MiniCPM5-1B-GGUF";
+    const std::string weights = "MiniCPM5-1B-Q4_K_M.gguf";
+    stage(fx.stage / "OpenBMB-MiniCPM5-1B-GGUF" / weights, staged_gguf("main"));
+    fx.script[repo] = ScriptedRepo{"minicpm-rev", {file(weights)}};
+    auto config = fixed_source_config(fx, source);
+    int builds = 0;
+    config.model_catalogs = [&] { ++builds; return nlohmann::json::array(); };
+    ModelManager mm(config);
+    const auto model = mm.get_model_info("MiniCPM5-1B-GGUF");
+    check(!model.downloaded && model.registry_source == "modelscope", "MiniCPM starts uncached and pinned to MS");
+    const int before = builds;
+    mm.download_registered_model(model, true);
+    const auto path = fs::path(mm.get_hf_cache_dir()) /
+        lemon::registry_repo_cache_dir_name(repo, RegistryId("modelscope")) / "snapshots" / "minicpm-rev" / weights;
+    check(builds == before && fs::is_regular_file(path),
+          "first load fetches MiniCPM from MS without rebuilding the catalog");
+}
+
+void test_fixed_source_switch_keeps_the_installed_gemma_variant() {
+    ShowAllModels show_all;
+    Fixture fx = make_fixture();
+    const std::string name = "Gemma-4-E4B-it-GGUF";
+    const std::string repo = "unsloth/gemma-4-E4B-it-GGUF";
+    const std::string main = "gemma-4-E4B-it-Q4_K_M.gguf", projector = "mmproj-F16.gguf";
+    stage(fx.stage / "unsloth-gemma-4-E4B-it-GGUF" / main, staged_gguf("main"));
+    stage(fx.stage / "unsloth-gemma-4-E4B-it-GGUF" / projector, staged_gguf("vision"));
+    fx.script[repo] = ScriptedRepo{"gemma-rev", {file(main), file(projector)}};
+
+    std::string source = "huggingface";
+    const auto config = fixed_source_config(fx, source);
+    lemon::utils::set_models_dir(lemon::utils::path_to_utf8(lemon::test::make_scratch_dir("gemma-switch")));
+    ModelManager mm(config);
+    for (const std::string installed : {"huggingface", "modelscope"}) {
+        reset_trace(fx);
+        mm.download_registered_model(mm.get_model_info(name), true);
+        const auto copy = mm.get_model_info(name);
+        check(copy.downloaded && copy.registry_source == installed && !fx.trace.urls.empty(),
+              "a missing Gemma variant downloads from the fixed default");
+        source = installed == "huggingface" ? "modelscope" : "huggingface";
+        mm.invalidate_models_cache(true);
+        reset_trace(fx);
+        const auto local = mm.get_model_info(name);
+        check(mm.get_downloaded_models().count(name) && mm.is_model_downloaded(name) &&
+              local.registry_source == installed && local.resolved_paths == copy.resolved_paths &&
+              fs::is_regular_file(fs::u8path(local.resolved_path("mmproj"))),
+              "the list and load use the same installed weights and projector after a source switch");
+        ModelManager restarted(config);
+        check(restarted.get_model_info(name).resolved_paths == copy.resolved_paths && restarted.is_model_downloaded(name),
+              "reopening the catalog discovers the same installed variant");
+        check(fx.trace.listings.empty() && fx.trace.urls.empty(), "local lookup does not contact a registry");
+        const auto weights = fs::u8path(copy.resolved_path());
+        const auto installed_at = fs::last_write_time(weights);
+        restarted.download_model(name, nlohmann::json::object(), false, nullptr, {}, true);
+        check(restarted.get_model_info(name).resolved_paths == copy.resolved_paths &&
+              fs::last_write_time(weights) == installed_at,
+              "a name-only pull keeps the installed variant at its original source");
+        fs::remove(fs::u8path(copy.resolved_path("mmproj")));
+    }
+    lemon::utils::set_models_dir("auto");
+}
+
+void test_shared_gemma_reselects_local_files_after_cache_changes() {
+    ShowAllModels show_all;
+    Fixture fx = make_fixture();
+    const auto old_root = lemon::test::make_scratch_dir("gemma-old-root");
+    const auto new_root = lemon::test::make_scratch_dir("gemma-new-root");
+    const std::string name = "Gemma-4-E4B-it-GGUF";
+    auto install = [&](const fs::path& root, const char* source) {
+        const auto repo = root / lemon::registry_repo_cache_dir_name(
+            "unsloth/gemma-4-E4B-it-GGUF", RegistryId(source));
+        stage(repo / "refs" / "main", "rev");
+        const auto snapshot = repo / "snapshots" / "rev";
+        stage(snapshot / "gemma-4-E4B-it-Q4_K_M.gguf", staged_gguf("main"));
+        stage(snapshot / "mmproj-F16.gguf", staged_gguf("vision"));
+        return snapshot;
+    };
+    std::string source = "modelscope";
+    const auto config = fixed_source_config(fx, source);
+    install(old_root, "huggingface");
+    const auto ms = install(new_root, "modelscope");
+    lemon::utils::set_models_dir(lemon::utils::path_to_utf8(old_root));
+    ModelManager mm(config);
+    const auto previous = mm.get_model_info(name);
+    check(previous.downloaded && previous.registry_source == "huggingface", "old root uses HF");
+    lemon::utils::set_models_dir(lemon::utils::path_to_utf8(new_root));
+    mm.invalidate_models_cache();
+    const auto moved = mm.get_model_info(name);
+    check(moved.downloaded && moved.registry_source == source &&
+          fs::u8path(moved.resolved_path("mmproj")) == ms / "mmproj-F16.gguf",
+          "changing roots finds the MS copy even while the old HF root remains readable");
+
+    const auto hf = install(new_root, "huggingface");
+    source = "huggingface";
+    mm.invalidate_models_cache(true);
+    const auto selected = mm.get_model_info(name);
+    check(selected.registry_source == "modelscope", "source switch retains the installed MS copy");
+    fs::remove(ms / "mmproj-F16.gguf");
+    mm.download_registered_model(selected);
+    const auto recovered = mm.get_model_info(name);
+    check(recovered.downloaded && recovered.registry_source == source &&
+          fs::u8path(recovered.resolved_path()) == hf / "gemma-4-E4B-it-Q4_K_M.gguf" &&
+          fs::u8path(recovered.resolved_path("mmproj")) == hf / "mmproj-F16.gguf" &&
+          fx.trace.listings.empty() && fx.trace.urls.empty(),
+          "direct load recovers the complete HF files without contacting a registry");
+    lemon::utils::set_models_dir("auto");
 }
 
 void test_a_second_pull_reselects_but_refetches_nothing() {
@@ -801,6 +921,9 @@ int main() {
     lemon::test::state_dir();
     test_a_pull_lands_exactly_the_selected_files();
     test_a_suggested_pull_uses_the_default_source();
+    test_fixed_modelscope_first_load_skips_catalog_rebuild();
+    test_fixed_source_switch_keeps_the_installed_gemma_variant();
+    test_shared_gemma_reselects_local_files_after_cache_changes();
     test_a_second_pull_reselects_but_refetches_nothing();
     test_a_missing_aux_checkpoint_is_refused_in_words();
     test_a_scheme_prefixed_router_downloads_from_its_repository();

@@ -249,6 +249,9 @@ public:
     backends::DownloadPolicy download_policy(const ModelInfo& info) const;
     json get_architecture_defaults(const std::string& architecture) const;
     std::string get_hf_cache_dir() const;
+    // Both load paths use the checked record in info. A repository model must pass the check after acquisition too.
+    void ensure_downloaded_for_load(const std::string& name, ModelInfo& info, bool do_not_upgrade = false,
+                                    const utils::CancelToken& cancel = utils::CancelToken());
     void download_registered_model(const ModelInfo& info, bool do_not_upgrade = false,
                                    DownloadProgressCallback progress_callback = nullptr);
     bool should_auto_update(const ModelInfo& info) const;
@@ -529,7 +532,10 @@ public:
     // Patches: bringing the published set in line with one thing that changed.
     // Each reads disk against the published view and takes the writer only for
     // the rows it touches.
-    void patch_download(const ModelArtifactStore&, const std::string& model_name, bool downloaded);
+    // After acquisition, downloaded_info identifies the source. For a failed file check,
+    // pass the original row and hold its snapshot through the call for the identity check under the writer lock.
+    void patch_download(const ModelArtifactStore&, const std::string& model_name, bool downloaded,
+                        const ModelInfo* downloaded_info = nullptr);
     void patch_removed(const std::string& model_name);
     static void patch_options(std::map<std::string, ModelInfo>& draft, const ModelInfo& info);
 };
@@ -551,7 +557,7 @@ std::string rejection_reason(const std::string& canonical_id);
 std::map<std::string, ModelInfo> supported_models();        // what /v1/models lists
 std::map<std::string, ModelInfo> downloaded_models();
 std::map<std::string, std::filesystem::path> resolved_paths_for(const std::string& canonical_id) const;
-bool is_downloaded(const ModelArtifactStore&, const std::string& name);   // rule 6
+bool is_downloaded(const ModelArtifactStore&, const std::string& name, ModelInfo* installed = nullptr);   // rule 6
 ```
 
 `info()` throws for a name no row answers, which is what the facade's lookup has always said; the nullable question is `find()`, whose argument is already canonical. Both return an aliasing `shared_ptr` into the published snapshot, so a caller holding a `ModelInfo` across a request keeps a valid object after the next swap.
@@ -581,7 +587,7 @@ Rules:
 3. Download status comes from artifact sources, never from a comparison on `ModelInfo::source`.
 4. The store runs no thread. `ensure_current()` composes on the thread of whoever asked — the sync service's worker, the directory watcher, or the request that found the set stale — and publishes with `std::atomic_store`. One compose runs at a time; a second caller that arrives while one runs waits for it rather than starting its own.
 5. The nine steps are the body of one function. The pipeline is fixed, not a pluggable stage list: a new stage is an edit to `ModelComposition::run()`, which is exactly the friction wanted here.
-6. A read publishes nothing. `generation` is the signal clients watch for "the set changed", so a read answers from the published snapshot and never takes the store lock — a read that published would invalidate every watcher without changing anything. The one exception is named rather than accidental: `is_downloaded(artifacts, name)` answers from the snapshot and, when the bytes have gone missing since the build, corrects the row through `patch_download` so every other reader sees it -- a change to the set, not a no-op, and the collections that route through the model follow it.
+6. Reads ordinarily leave the published generation unchanged. When a file check finds missing bytes, `is_downloaded` corrects the checked row through `patch_download`, along with collections that depend on it. A replacement published before the write keeps its own state. The check retries only if a valid snapshot contains a different row marked downloaded. It makes at most four checks and returns false if it cannot confirm an installation. On success it copies the row that passed the check into `installed` when supplied; the loader uses that row's resolved paths.
 6a. **An invalidation publishes nothing either.** `ModelStore::invalidate()` takes the writer lock, clears `cache_valid_`, returns: no draft copied, no tables derived, no generation. Marking the set stale changes no rows, and the rebuild that follows is the change — so invalidating twice and reading once moves the generation once. `Write::invalidate_cache()` survives for the four callers that invalidate from inside a write they are already publishing: a download completing through a backend that rebuilds its own model list, and the three ingest paths beside it. An invalidation does bump `invalidations_`, a second counter no client watches: a compose in flight records it when it starts and refuses its own candidate if it moved, so a persist that lands mid-compose cannot be buried under a set composed before it. Bumping `generation` for this was rejected — an invalidation publishes no set, and the generation is the signal that one was.
 6b. **The facade's read verbs are the read seam, and they stay.** `get_model_info`,
 `model_exists`, `resolve_model_name`, `get_public_model_name` and `get_model_filter_reason` are
